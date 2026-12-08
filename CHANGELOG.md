@@ -10,4 +10,5 @@
 - Webhooks in Flutterwave's legacy format (`event.type`, such as `CARD_TRANSACTION`, without a `data` wrapper), which test-mode accounts were found to receive by default.
 - A charge webhook that the API doesn't confirm isn't remembered as processed, so a forged one can't block the genuine webhook.
 - API errors include the reason Flutterwave puts in `data`, such as `Insufficient Wallet Balance`. A response that can't be read is logged with its shape (field names and types, never values).
+- Refunds take the transaction id from the request: the response's `tx_id` is an internal id, not the transaction id.
 - Runnable examples (`charge`, `refund`, `send_webhook`), a demo app and a TESTING.md guide for Flutterwave test mode. Examples refuse live keys unless `FLUTTERWAVE_ALLOW_LIVE=1`.

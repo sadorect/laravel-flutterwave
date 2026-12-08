@@ -97,7 +97,7 @@ flutterwave
     .await?;
 ```
 
-The transaction is verified first. Refunds of unpaid payments, of more than was paid, in another currency, or below Flutterwave's minimum (₦100, KES 10) are refused before they reach Flutterwave.
+After a partial refund, refund the rest with `partial`: Flutterwave refuses a full refund then. The transaction is verified first. Refunds of unpaid payments, of more than was paid, in another currency, or below Flutterwave's minimum (₦100, KES 10) are refused before they reach Flutterwave.
 
 ## Webhooks
 

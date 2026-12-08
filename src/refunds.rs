@@ -56,7 +56,6 @@ pub struct Refund {
 #[derive(Deserialize)]
 struct RawRefund {
     id: u64,
-    tx_id: u64,
     amount_refunded: Number,
     status: String,
     #[serde(default)]
@@ -66,10 +65,10 @@ struct RawRefund {
 }
 
 impl RawRefund {
-    fn into_refund(self, currency: Currency) -> Result<Refund, FlutterwaveError> {
+    fn into_refund(self, transaction_id: u64, currency: Currency) -> Result<Refund, FlutterwaveError> {
         Ok(Refund {
             id: self.id,
-            transaction_id: self.tx_id,
+            transaction_id,
             amount: Money::from_api(&self.amount_refunded, currency).map_err(|_| FlutterwaveError::InvalidResponse)?,
             status: RefundStatus::from_detail(&self.status),
             status_detail: self.status,
@@ -97,6 +96,9 @@ pub struct CreateRefund {
 
 impl CreateRefund {
     /// Refund the whole payment.
+    ///
+    /// Flutterwave refuses this after a partial refund ("Sum of total refunds cannot be greater
+    /// than the charged amount"): refund the rest with [`CreateRefund::partial`].
     #[must_use]
     pub fn full(transaction_id: u64) -> Self {
         Self {
@@ -187,11 +189,13 @@ impl Flutterwave {
                 .json(&body),
         )
         .await?;
-        if raw.tx_id != refund.transaction_id {
-            return Err(FlutterwaveError::InvalidResponse);
-        }
-
-        raw.into_refund(amount.currency())
+        // The response's `tx_id` is an internal id, not the transaction id: test mode returned
+        // 9905664 for transaction 10662113. So the refund is tied to the id it was asked for.
+        let (refund_id, returned_amount) = (raw.id, raw.amount_refunded.to_string());
+        raw.into_refund(refund.transaction_id, amount.currency())
+            .inspect_err(|_| {
+                tracing::warn!(refund_id, %returned_amount, "Couldn't read the amount of Flutterwave's refund");
+            })
     }
 }
 

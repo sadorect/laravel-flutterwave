@@ -19,7 +19,7 @@ fn refunded(tx_id: u64, amount: serde_json::Value, status: &str) -> serde_json::
     ok(json!({
         "id": 8612,
         "account_id": 73362,
-        "tx_id": tx_id,
+        "tx_id": tx_id + 4_000_000, // An internal id, unlike the transaction id.
         "flw_ref": "URF_1577867664541_3572735",
         "wallet_id": 74639,
         "amount_refunded": amount,
@@ -60,7 +60,7 @@ async fn a_partial_refund_sends_the_amount_in_the_main_unit(app: Application) {
 }
 
 #[laravel::test(app = common::create)]
-async fn a_full_refund_uses_the_verified_amount(app: Application) {
+async fn a_full_refund_sends_the_verified_amount(app: Application) {
     let http = client::fake()
         .with(
             "api.flutterwave.com/v3/transactions/5/verify",
@@ -75,6 +75,8 @@ async fn a_full_refund_uses_the_verified_amount(app: Application) {
     let refund = flutterwave.refund(CreateRefund::full(5)).await.unwrap();
 
     assert_eq!(refund.status, RefundStatus::Pending);
+    assert_eq!(refund.amount, Money::parse_major("2500.50", Currency::Ngn).unwrap());
+    assert_eq!(refund.transaction_id, 5);
     http.assert_sent(|request| request.data()["amount"] == json!(2500.5));
 }
 
