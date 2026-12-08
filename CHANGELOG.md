@@ -1,6 +1,6 @@
 # Changelog
 
-## 0.1.0 (unreleased)
+## 0.1.0 (2026-12-08)
 
 - Payments on Flutterwave's hosted checkout (v3 Standard): `initialize`, `verify`, `verify_by_reference` and `verify_payment`, which checks status, reference, amount and currency. The checkout link must be on Flutterwave's domains; test-mode domains are only accepted with a test key.
 - Refunds, full and partial, checked against the verified payment and Flutterwave's minimums.
