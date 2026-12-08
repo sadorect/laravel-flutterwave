@@ -418,6 +418,7 @@ struct Envelope<T> {
 pub struct Flutterwave {
     secret_key: Secret,
     timeout: laravel::time::ExactDuration,
+    test_mode: bool,
 }
 
 impl std::fmt::Debug for Flutterwave {
@@ -435,6 +436,7 @@ impl Flutterwave {
         Self {
             secret_key: config.secret_key.clone(),
             timeout: config.timeout,
+            test_mode: config.is_test(),
         }
     }
 
@@ -509,7 +511,7 @@ impl Flutterwave {
 
         let raw: RawLink = Self::send(self.post("/v3/payments").json(&body)).await?;
         // Customers are redirected here, so it must be Flutterwave's own checkout.
-        if !is_flutterwave_url(&raw.link) {
+        if !is_flutterwave_url(&raw.link, self.test_mode) {
             return Err(FlutterwaveError::InvalidResponse);
         }
 
@@ -569,8 +571,15 @@ fn truncate(message: &str) -> String {
     message.chars().take(200).collect()
 }
 
-/// Whether a URL is an `https` page on Flutterwave's own domains.
-pub(crate) fn is_flutterwave_url(url: &str) -> bool {
+/// Flutterwave's domains for live checkout.
+const LIVE_DOMAINS: &[&str] = &["flutterwave.com"];
+
+/// Flutterwave's domains for test-mode checkout, such as `checkout-v2.dev-flutterwave.com`. A live
+/// key never accepts them, so a real customer is never sent to a test page.
+const TEST_DOMAINS: &[&str] = &["flutterwave.com", "dev-flutterwave.com", "f4b-flutterwave.com"];
+
+/// Whether a URL is an `https` page on Flutterwave's own domains for this mode.
+pub(crate) fn is_flutterwave_url(url: &str, test_mode: bool) -> bool {
     let Some(rest) = url.strip_prefix("https://") else {
         return false;
     };
@@ -579,7 +588,8 @@ pub(crate) fn is_flutterwave_url(url: &str) -> bool {
         return false;
     }
 
-    ["flutterwave.com", "f4b-flutterwave.com"]
+    let domains = if test_mode { TEST_DOMAINS } else { LIVE_DOMAINS };
+    domains
         .iter()
         .any(|domain| host == *domain || host.strip_suffix(domain).is_some_and(|sub| sub.ends_with('.')))
 }
@@ -621,16 +631,29 @@ mod tests {
 
     #[test]
     fn only_flutterwave_hosts_are_accepted() {
+        for test_mode in [false, true] {
+            assert!(is_flutterwave_url(
+                "https://checkout.flutterwave.com/v3/hosted/pay/flwlnk-01abc",
+                test_mode
+            ));
+        }
+        // Seen from the real test-mode API.
         assert!(is_flutterwave_url(
-            "https://checkout.flutterwave.com/v3/hosted/pay/flwlnk-01abc"
+            "https://checkout-v2.dev-flutterwave.com/v3/hosted/pay/x",
+            true
         ));
-        assert!(is_flutterwave_url(
-            "https://checkout-testing.f4b-flutterwave.com/v3/hosted/pay/x"
+        assert!(!is_flutterwave_url(
+            "https://checkout-v2.dev-flutterwave.com/v3/hosted/pay/x",
+            false
         ));
-        assert!(!is_flutterwave_url("http://checkout.flutterwave.com/x"));
-        assert!(!is_flutterwave_url("https://flutterwave.com.evil.example/x"));
-        assert!(!is_flutterwave_url("https://evilflutterwave.com/x"));
-        assert!(!is_flutterwave_url("https://checkout.flutterwave.com@evil.example/x"));
-        assert!(!is_flutterwave_url("https://checkout.flutterwave.com:8443/x"));
+        assert!(!is_flutterwave_url("https://evil-dev-flutterwave.com/x", true));
+        assert!(!is_flutterwave_url("http://checkout.flutterwave.com/x", true));
+        assert!(!is_flutterwave_url("https://flutterwave.com.evil.example/x", true));
+        assert!(!is_flutterwave_url("https://evilflutterwave.com/x", true));
+        assert!(!is_flutterwave_url(
+            "https://checkout.flutterwave.com@evil.example/x",
+            true
+        ));
+        assert!(!is_flutterwave_url("https://checkout.flutterwave.com:8443/x", true));
     }
 }

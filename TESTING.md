@@ -144,4 +144,4 @@ Tick each one off. "Webhooks" means the demo page's table; refresh it after each
 | Webhooks answer `404` | `FLUTTERWAVE_WEBHOOK_HASH` isn't set, so the route isn't registered. |
 | Webhooks answer `403` | `FLUTTERWAVE_WEBHOOK_ALLOWED_IPS` is set but the request came from another address. |
 | Customers return to `localhost` after paying | `APP_URL` still points at localhost. Set it to the public address and restart. |
-| `Flutterwave's response couldn't be read` after `initialize` | The checkout link wasn't on `flutterwave.com` or `f4b-flutterwave.com`. Please open an issue with the link's host (not the whole link). |
+| `Flutterwave's response couldn't be read` after `initialize` | The checkout link wasn't on Flutterwave's domains (`flutterwave.com`; in test mode also `dev-flutterwave.com`). Please open an issue with the link's host (not the whole link). |
