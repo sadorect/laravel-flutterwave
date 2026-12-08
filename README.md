@@ -138,6 +138,10 @@ Replays are remembered in your default cache store, so use a shared store such a
 
 The application refuses to start, naming the variable but never its value, when the secret key isn't a Flutterwave secret key, the webhook hash is too short, or a setting is malformed.
 
+## Testing
+
+[TESTING.md](TESTING.md) walks through testing against Flutterwave's test mode: test keys and cards, the runnable programs in `examples/` (`charge`, `refund`, `send_webhook`), and the demo app in `demo/`, which receives real webhooks once it has a public address.
+
 ## Security
 
 See [SECURITY.md](SECURITY.md) for what this crate defends against and what it leaves to your app.

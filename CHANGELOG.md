@@ -7,3 +7,4 @@
 - Webhook route with a constant-time `verif-hash` check and replay protection, dispatching `WebhookReceived`, and `ChargeSucceeded` only after the payment is confirmed with the API.
 - `Money` in subunits, converted to and from Flutterwave's main-unit amounts exactly, for NGN, GHS, KES, ZAR, USD, EUR and GBP.
 - `Secret` and the `FLUTTERWAVE_*` configuration section, with startup checks that never print values.
+- Runnable examples (`charge`, `refund`, `send_webhook`), a demo app and a TESTING.md guide for Flutterwave test mode. Examples refuse live keys unless `FLUTTERWAVE_ALLOW_LIVE=1`.
