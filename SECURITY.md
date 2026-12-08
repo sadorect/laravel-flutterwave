@@ -24,11 +24,17 @@ So this crate never treats a webhook as proof of payment. `ChargeSucceeded` is d
 | Injection in references | References are limited to letters, digits, `-`, `_`, `.` and `=`, and sent as an encoded query parameter. Transaction ids are numbers. |
 | Oversized bodies | Bodies over 256 KB are refused before they're parsed. |
 | Over-refunds | Refunds are checked against the verified payment: it must be paid, in the same currency, the refund no larger, and not below Flutterwave's minimum. |
-| Redirects to look-alike sites | Checkout links are only returned if they're `https` pages on `flutterwave.com` or `f4b-flutterwave.com`. |
+| Redirects to look-alike sites | Checkout and card-authentication links are only returned if they're `https` pages on `flutterwave.com` or `f4b-flutterwave.com` (and, with a test key only, `dev-flutterwave.com`). |
+| Unwanted payouts | Transfers are refused unless `FLUTTERWAVE_TRANSFERS_ENABLED=true`, and above the per-currency `FLUTTERWAVE_TRANSFER_LIMITS`; with limits set, other currencies are refused. Flutterwave also requires the server's IP to be whitelisted. The response must match the reference and amount sent. |
+| Forged transfer and subscription webhooks | `TransferSettled` is dispatched only when the transfer fetched from the API has the final status the webhook claims; `SubscriptionChanged` only when the customer's subscriptions at Flutterwave show it. Forged ones are ignored and not remembered. |
+| Card token leaks | Reusable card tokens are only returned by `saved_card`, as a `Secret`. They're never on `Transaction`, events or logs. |
+| Subscriptions activated without paying | Billing activates a stored subscription only from a charge the API confirmed, with the checkout's reference and the plan's exact price, or a renewal from the same email for the plan's price. |
 
 ## What it can't do for you
 
 - **Check your prices.** `ChargeSucceeded` proves Flutterwave took the money. Your listener must still call `transaction.ensure_paid(order.total())` with the amount from your own database.
 - **Make listeners idempotent.** Replay protection stops duplicate webhooks, but a queued listener can still be retried by your queue. Make fulfilment safe to run twice.
 - **Share replay state between servers** unless your default cache store is shared, such as Redis or the database.
+- **Store card tokens safely.** Encrypt them at rest and charge them only for the customer they belong to.
+- **Approve payouts.** Who may trigger `transfer`, and for whom, is your app's decision. Consider Flutterwave's dashboard approval for transfers as well.
 - **Confirm refund webhooks.** Flutterwave's refund webhooks have no `event` field and aren't typed yet. They're dispatched as `WebhookReceived` with the whole body.

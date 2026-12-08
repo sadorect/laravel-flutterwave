@@ -69,7 +69,23 @@ cargo run --example refund -- 4975363 500.00
 
 # Print a curl command that sends a webhook with your secret hash
 cargo run --example send_webhook -- http://localhost:8000/api/flutterwave/webhook
+
+# Charge the card of a paid card payment again, without checkout (the transaction id from charge).
+# The bank may ask you to authenticate: the example prints the page to open.
+cargo run --example saved_card -- 4975363 100.00
+
+# Create a plan, pay its first charge, then list and cancel the subscription
+cargo run --example subscription -- you@example.com 500.00
+
+# Create a subaccount and take a payment split with it. Flutterwave allows one subaccount per
+# bank account, so change the account number in examples/split.rs to run it again.
+cargo run --example split -- you@example.com 1000.00
+
+# Send ₦100 to a test bank account. Needs this machine's IP whitelisted in the dashboard.
+FLUTTERWAVE_TRANSFERS_ENABLED=true cargo run --example transfer -- 044 0690000040 100.00
 ```
+
+Known test-mode limits, found while testing this crate: listing subscriptions answers `400 Service error`, account lookup answers `503`, and card refunds fail with `Insufficient Wallet Balance` until your test balance is funded. The crate reports these as errors; they work in live mode.
 
 ## 5. Run the demo app
 
@@ -116,10 +132,25 @@ Tick each one off. "Webhooks" means the demo page's table; refresh it after each
 
 - [ ] Pay ₦100 with the PIN card. You return to the demo and see **Paid**, with a transaction id. The order shows `paid`. Webhooks show `charge.completed` and `ChargeSucceeded … (confirmed with the API)`.
 - [ ] Pay with the 3DS card. Same result.
-- [ ] Pay with a declined card. The callback page shows **Not paid**, and the order stays `pending`. Webhooks show `charge.completed` with status `failed`, and no `ChargeSucceeded`.
+- [ ] Pay with a declined card. The callback page shows **Not paid**, and the order stays `pending`. Webhooks show the charge with status `failed`, then `ChargeFailed`, and no `ChargeSucceeded`.
 - [ ] Start a payment and close the checkout tab. The order stays `pending`.
 - [ ] Open `/flutterwave/callback?tx_ref=<a pending order's reference>&status=successful` yourself. It shows **Not paid**: a forged redirect can't mark an order paid.
 - [ ] Pay ₦100.50. The order shows `NGN 100.50`, and the payment verifies: decimal amounts round-trip exactly.
+- [ ] Set `FLUTTERWAVE_PUBLIC_KEY` and use **inline checkout**. Flutterwave's checkout opens over the page, and the callback shows **Paid**. View the page's source: it holds your `FLWPUBK_TEST-` key and never the secret key.
+- [ ] Set `DEMO_SUBACCOUNT` and pay with **Split** ticked. The payment verifies, and the dashboard shows the subaccount's share.
+
+**Subscriptions**
+
+- [ ] Set `DEMO_PLAN_ID` and **Subscribe**. Before paying, the home page shows the subscription as `incomplete`.
+- [ ] Pay. Once the charge webhook arrives, the subscription shows `active` with the transaction id.
+- [ ] **Cancel subscription**. It shows `cancelled`.
+
+**Saved cards and transfers (admin)**
+
+- [ ] **Charge a saved card** with a paid card order's reference. The page shows the card's brand and last four digits, never the token. If the bank asks for authentication, follow the link; the new order becomes `paid` once the webhook arrives.
+- [ ] Send a **transfer** with `FLUTTERWAVE_TRANSFERS_ENABLED=false`. It's refused before reaching Flutterwave.
+- [ ] Set `FLUTTERWAVE_TRANSFER_LIMITS="NGN 1000.00"` and try ₦1,000.01. It's refused before reaching Flutterwave.
+- [ ] With transfers on and the server's IP whitelisted, send ₦100 to bank `044`, account `0690000040`. Webhooks show `TransferSettled` with status `SUCCESSFUL`.
 
 **Webhook security**
 
@@ -144,4 +175,7 @@ Tick each one off. "Webhooks" means the demo page's table; refresh it after each
 | Webhooks answer `404` | `FLUTTERWAVE_WEBHOOK_HASH` isn't set, so the route isn't registered. |
 | Webhooks answer `403` | `FLUTTERWAVE_WEBHOOK_ALLOWED_IPS` is set but the request came from another address. |
 | Customers return to `localhost` after paying | `APP_URL` still points at localhost. Set it to the public address and restart. |
+| `Please enable IP Whitelisting to access this service` | Transfers need this server's IP address under **Settings > Whitelisted IP addresses** in the dashboard. |
+| `Wrong token or email passed` | A saved card's token only works with the email address of the payment it came from. |
+| `A subaccount with the account number and bank already exists` | Flutterwave allows one subaccount per bank account. Use the existing one (`subaccount(id)`) or another account. |
 | `Flutterwave's response couldn't be read` after `initialize` | The checkout link wasn't on Flutterwave's domains (`flutterwave.com`; in test mode also `dev-flutterwave.com`). Please open an issue with the link's host (not the whole link). |
