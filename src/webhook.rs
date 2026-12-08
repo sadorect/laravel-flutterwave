@@ -28,8 +28,9 @@ pub const HASH_HEADER: &str = "verif-hash";
 /// for it to handle events this crate doesn't type yet, such as `transfer.completed`.
 #[derive(Debug, Clone, Event, Queueable)]
 pub struct WebhookReceived {
-    /// The event name, such as `charge.completed`. Some webhooks, such as refund updates, have
-    /// none.
+    /// The event name, such as `charge.completed`. For accounts on Flutterwave's legacy webhook
+    /// format, it's the `event.type` field instead, such as `CARD_TRANSACTION`. Some webhooks,
+    /// such as refund updates, have none.
     pub event: Option<String>,
     /// The event's `data` object, or the whole body when the webhook has no `data`.
     pub data: Value,
@@ -37,7 +38,7 @@ pub struct WebhookReceived {
 
 /// A payment succeeded, as confirmed with Flutterwave's API.
 ///
-/// Dispatched for a `charge.completed` webhook after the transaction was fetched from
+/// Dispatched for a `charge.completed` webhook (or a legacy-format `…_TRANSACTION` one) after the transaction was fetched from
 /// Flutterwave's verify endpoint, reported as `successful`, and matched the webhook's reference,
 /// amount and currency.
 ///
@@ -99,7 +100,13 @@ pub async fn webhook(
     let Ok(Value::Object(mut payload)) = serde_json::from_slice::<Value>(body) else {
         return Ok(StatusCode::BAD_REQUEST.into_response());
     };
-    let event = payload.get("event").and_then(Value::as_str).map(str::to_owned);
+    // v3 webhooks name the event in `event`; the legacy format, still the default for many
+    // accounts, names it in `event.type` and has no `data` wrapper.
+    let event = payload
+        .get("event")
+        .or_else(|| payload.get("event.type"))
+        .and_then(Value::as_str)
+        .map(str::to_owned);
     let data = match payload.remove("data") {
         Some(data) => data,
         None => Value::Object(payload),
@@ -111,10 +118,18 @@ pub async fn webhook(
         return Ok(StatusCode::OK.into_response());
     }
 
-    if let Err(error) = handle(&flutterwave, event, data).await {
-        // Let Flutterwave's retry try again.
-        cache::forget(&key).await?;
-        return Err(error);
+    match handle(&flutterwave, event, data).await {
+        Ok(Handled::Done) => {}
+        // A charge the API didn't confirm isn't remembered, so a forged webhook can't use up the
+        // replay key of the genuine one that follows.
+        Ok(Handled::Unconfirmed) => {
+            cache::forget(&key).await?;
+        }
+        Err(error) => {
+            // Let Flutterwave's retry try again.
+            cache::forget(&key).await?;
+            return Err(error);
+        }
     }
 
     Ok(StatusCode::OK.into_response())
@@ -129,7 +144,15 @@ fn hash_matches(config: &FlutterwaveConfig, header: Option<&str>) -> bool {
     }
 }
 
-async fn handle(flutterwave: &Flutterwave, event: Option<String>, data: Value) -> laravel::Result<()> {
+/// What became of a webhook with the right hash.
+enum Handled {
+    /// Processed, and remembered so a replay is ignored.
+    Done,
+    /// A successful charge that Flutterwave's API didn't confirm, so it was ignored.
+    Unconfirmed,
+}
+
+async fn handle(flutterwave: &Flutterwave, event: Option<String>, data: Value) -> laravel::Result<Handled> {
     WebhookReceived {
         event: event.clone(),
         data: data.clone(),
@@ -137,13 +160,21 @@ async fn handle(flutterwave: &Flutterwave, event: Option<String>, data: Value) -
     .dispatch()
     .await?;
 
-    if event.as_deref() == Some("charge.completed")
-        && let Some(charge) = charge_succeeded(flutterwave, &data).await?
-    {
-        charge.dispatch().await?;
+    let successful = data.get("status").and_then(Value::as_str) == Some("successful");
+    if is_charge(event.as_deref()) && successful {
+        match charge_succeeded(flutterwave, &data).await? {
+            Some(charge) => charge.dispatch().await?,
+            None => return Ok(Handled::Unconfirmed),
+        }
     }
 
-    Ok(())
+    Ok(Handled::Done)
+}
+
+/// Whether an event reports a payment: `charge.completed`, or a legacy `…_TRANSACTION` type such
+/// as `CARD_TRANSACTION` or `BANK_TRANSFER_TRANSACTION`.
+fn is_charge(event: Option<&str>) -> bool {
+    event.is_some_and(|event| event == "charge.completed" || event.ends_with("_TRANSACTION"))
 }
 
 /// Build [`ChargeSucceeded`] from a `charge.completed` payload, confirming it with the API.
@@ -156,7 +187,7 @@ async fn charge_succeeded(flutterwave: &Flutterwave, data: &Value) -> laravel::R
     }
     let (Some(id), Some(reference)) = (
         data.get("id").and_then(Value::as_u64),
-        data.get("tx_ref").and_then(Value::as_str),
+        data.get("tx_ref").or_else(|| data.get("txRef")).and_then(Value::as_str),
     ) else {
         tracing::warn!("A charge.completed webhook didn't have an id and tx_ref");
         return Ok(None);
@@ -239,6 +270,16 @@ mod tests {
     use serde_json::json;
 
     use super::*;
+
+    #[test]
+    fn charge_events_in_both_formats_are_recognised() {
+        assert!(is_charge(Some("charge.completed")));
+        assert!(is_charge(Some("CARD_TRANSACTION")));
+        assert!(is_charge(Some("BANK_TRANSFER_TRANSACTION")));
+        assert!(!is_charge(Some("transfer.completed")));
+        assert!(!is_charge(Some("Transfer")));
+        assert!(!is_charge(None));
+    }
 
     #[test]
     fn the_replay_key_uses_the_event_id_and_status() {

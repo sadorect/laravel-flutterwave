@@ -314,7 +314,13 @@ async fn log_webhook(event: Event<WebhookReceived>) -> laravel::Result<()> {
         .and_then(|status| status.as_str())
         .unwrap_or_default()
         .to_owned();
-    log(&name, format!("unconfirmed: id {id}, status {status}")).await
+    // Field names only, never values: shows which webhook format the dashboard sends.
+    let fields = event
+        .data
+        .as_object()
+        .map(|object| object.keys().cloned().collect::<Vec<_>>().join(","))
+        .unwrap_or_default();
+    log(&name, format!("unconfirmed: id {id}, status {status}; fields {fields}")).await
 }
 
 /// A payment confirmed with Flutterwave's API: mark the order paid, if the amount matches.

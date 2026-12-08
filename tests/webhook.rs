@@ -2,7 +2,7 @@
 
 mod common;
 
-use common::{WEBHOOK, WEBHOOK_HASH, charge_completed, ok, transaction};
+use common::{WEBHOOK, WEBHOOK_HASH, charge_completed, legacy_charge, ok, transaction};
 use laravel::event::{self, Event};
 use laravel::http::client;
 use laravel::testing::prelude::*;
@@ -250,4 +250,77 @@ fn without_a_hash_there_is_no_webhook_route_app() -> Application {
     common::configure()
         .with_envs([("FLUTTERWAVE_WEBHOOK_HASH", "")])
         .create()
+}
+
+#[laravel::test(app = common::create)]
+async fn a_legacy_format_charge_is_confirmed_and_dispatched(app: Application) {
+    let events = event::fake();
+    let http = client::fake()
+        .with(
+            "api.flutterwave.com/v3/transactions/10661987/verify",
+            ok(transaction(10_661_987, "demo-abc", "successful", json!(100), "NGN")),
+        )
+        .prevent_stray_requests();
+
+    app.post(WEBHOOK)
+        .header("verif-hash", WEBHOOK_HASH)
+        .body(legacy_charge(10_661_987, "demo-abc", "successful", json!(100), "NGN"))
+        .await
+        .assert_ok();
+
+    http.assert_sent_count(1);
+    events.assert_dispatched_where::<WebhookReceived>(|event| {
+        event.event.as_deref() == Some("CARD_TRANSACTION") && event.data["txRef"] == "demo-abc"
+    });
+    events.assert_dispatched_where::<ChargeSucceeded>(|event| {
+        event.transaction.id == 10_661_987 && event.transaction.reference == "demo-abc"
+    });
+}
+
+#[laravel::test(app = common::create)]
+async fn a_legacy_format_charge_that_disagrees_with_the_api_is_ignored(app: Application) {
+    let events = event::fake();
+    let _http = client::fake().with(
+        "api.flutterwave.com/v3/transactions/10661987/verify",
+        ok(transaction(10_661_987, "demo-abc", "successful", json!(100), "NGN")),
+    );
+
+    app.post(WEBHOOK)
+        .header("verif-hash", WEBHOOK_HASH)
+        .body(legacy_charge(
+            10_661_987,
+            "demo-abc",
+            "successful",
+            json!(99_999),
+            "NGN",
+        ))
+        .await
+        .assert_ok();
+
+    events.assert_not_dispatched::<ChargeSucceeded>();
+}
+
+#[laravel::test(app = common::create)]
+async fn a_forged_charge_does_not_block_the_genuine_webhook(app: Application) {
+    let events = event::fake();
+    let _http = client::fake().with(
+        "api.flutterwave.com/v3/transactions/9001/verify",
+        ok(transaction(9001, "order-1042", "successful", json!(5000), "NGN")),
+    );
+
+    // Someone with the hash sends a wrong amount first: ignored, and not remembered.
+    app.post(WEBHOOK)
+        .header("verif-hash", WEBHOOK_HASH)
+        .body(charge_completed(9001, "order-1042", "successful", json!(1), "NGN"))
+        .await
+        .assert_ok();
+    events.assert_not_dispatched::<ChargeSucceeded>();
+
+    // Flutterwave's genuine webhook for the same transaction is still processed.
+    app.post(WEBHOOK)
+        .header("verif-hash", WEBHOOK_HASH)
+        .body(charge_completed(9001, "order-1042", "successful", json!(5000), "NGN"))
+        .await
+        .assert_ok();
+    events.assert_dispatched_times::<ChargeSucceeded>(1);
 }

@@ -7,4 +7,7 @@
 - Webhook route with a constant-time `verif-hash` check and replay protection, dispatching `WebhookReceived`, and `ChargeSucceeded` only after the payment is confirmed with the API.
 - `Money` in subunits, converted to and from Flutterwave's main-unit amounts exactly, for NGN, GHS, KES, ZAR, USD, EUR and GBP.
 - `Secret` and the `FLUTTERWAVE_*` configuration section, with startup checks that never print values.
+- Webhooks in Flutterwave's legacy format (`event.type`, such as `CARD_TRANSACTION`, without a `data` wrapper), which test-mode accounts were found to receive by default.
+- A charge webhook that the API doesn't confirm isn't remembered as processed, so a forged one can't block the genuine webhook.
+- API errors include the reason Flutterwave puts in `data`, such as `Insufficient Wallet Balance`. A response that can't be read is logged with its shape (field names and types, never values).
 - Runnable examples (`charge`, `refund`, `send_webhook`), a demo app and a TESTING.md guide for Flutterwave test mode. Examples refuse live keys unless `FLUTTERWAVE_ALLOW_LIVE=1`.

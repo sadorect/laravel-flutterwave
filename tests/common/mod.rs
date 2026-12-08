@@ -53,3 +53,19 @@ pub fn charge_completed(id: u64, reference: &str, status: &str, amount: Value, c
     })
     .to_string()
 }
+
+/// A charge webhook in Flutterwave's legacy format, as sent to accounts without v3 webhooks.
+pub fn legacy_charge(id: u64, reference: &str, status: &str, amount: Value, currency: &str) -> String {
+    json!({
+        "id": id,
+        "txRef": reference,
+        "flwRef": "FLW-MOCK-123",
+        "amount": amount,
+        "charged_amount": amount,
+        "status": status,
+        "currency": currency,
+        "customer": { "email": "ada@example.com" },
+        "event.type": "CARD_TRANSACTION",
+    })
+    .to_string()
+}

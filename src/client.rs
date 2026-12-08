@@ -466,20 +466,42 @@ impl Flutterwave {
         };
         let status = response.status().as_u16();
 
-        match response.json::<Envelope<T>>() {
-            Ok(Envelope {
-                status: outcome,
-                data: Some(data),
-                ..
-            }) if outcome == "success" && response.successful() => Ok(data),
-            Ok(Envelope { message, .. }) => Err(FlutterwaveError::Api {
+        let Ok(envelope) = response.json::<Envelope<Value>>() else {
+            return Err(if response.successful() {
+                FlutterwaveError::InvalidResponse
+            } else {
+                FlutterwaveError::Api {
+                    status,
+                    message: String::new(),
+                }
+            });
+        };
+
+        match envelope.data {
+            Some(data) if envelope.status == "success" && response.successful() => {
+                let shape = shape(&data);
+                serde_json::from_value(data).map_err(|error| {
+                    // The field names and types, never the values: enough to see what changed.
+                    tracing::warn!(
+                        expected = std::any::type_name::<T>(),
+                        problem = ?error.classify(),
+                        line = error.line(),
+                        %shape,
+                        "Couldn't read a response from Flutterwave"
+                    );
+                    FlutterwaveError::InvalidResponse
+                })
+            }
+            // Flutterwave often puts the reason in `data`, such as "Insufficient Wallet Balance".
+            Some(Value::String(detail)) if !detail.is_empty() && detail != envelope.message => {
+                Err(FlutterwaveError::Api {
+                    status,
+                    message: truncate(&format!("{}: {detail}", envelope.message)),
+                })
+            }
+            _ => Err(FlutterwaveError::Api {
                 status,
-                message: truncate(&message),
-            }),
-            Err(_) if response.successful() => Err(FlutterwaveError::InvalidResponse),
-            Err(_) => Err(FlutterwaveError::Api {
-                status,
-                message: String::new(),
+                message: truncate(&envelope.message),
             }),
         }
     }
@@ -567,6 +589,25 @@ impl Flutterwave {
     }
 }
 
+/// A JSON value's structure, with every value replaced by its type, such as
+/// `{id: number, status: string}`.
+fn shape(value: &Value) -> String {
+    match value {
+        Value::Null => "null".into(),
+        Value::Bool(_) => "bool".into(),
+        Value::Number(_) => "number".into(),
+        Value::String(_) => "string".into(),
+        Value::Array(items) => format!("[{}]", items.first().map_or_else(String::new, shape)),
+        Value::Object(object) => {
+            let fields: Vec<String> = object
+                .iter()
+                .map(|(key, value)| format!("{key}: {}", shape(value)))
+                .collect();
+            format!("{{{}}}", fields.join(", "))
+        }
+    }
+}
+
 fn truncate(message: &str) -> String {
     message.chars().take(200).collect()
 }
@@ -628,6 +669,14 @@ pub(crate) fn validate_reference(reference: &str) -> Result<(), FlutterwaveError
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_shape_has_no_values() {
+        let data = serde_json::json!({"id": 7, "email": "ada@example.com", "meta": {"tags": ["a"]}, "x": null});
+        let shape = shape(&data);
+        assert!(!shape.contains("ada@example.com") && !shape.contains('7'));
+        assert!(shape.contains("email: string") && shape.contains("tags: [string]") && shape.contains("x: null"));
+    }
 
     #[test]
     fn only_flutterwave_hosts_are_accepted() {

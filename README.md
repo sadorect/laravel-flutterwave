@@ -106,7 +106,9 @@ Flutterwave's v3 webhooks aren't signed: they carry your dashboard's secret hash
 The route is registered at `/api/flutterwave/webhook` when `FLUTTERWAVE_WEBHOOK_HASH` is set. It dispatches:
 
 - `WebhookReceived` for every webhook with the right hash, once per event. Its data is unconfirmed.
-- `ChargeSucceeded` for a `charge.completed` webhook, only after Flutterwave's verify endpoint reports the payment as `successful` with the same reference, amount and currency.
+- `ChargeSucceeded` for a `charge.completed` webhook (or a `…_TRANSACTION` one, in Flutterwave's legacy format), only after Flutterwave's verify endpoint reports the payment as `successful` with the same reference, amount and currency.
+
+Both of Flutterwave's webhook formats are understood: v3 (`event` and `data`) and the legacy one many accounts still get (`event.type`, such as `CARD_TRANSACTION`, with the fields at the top level). A forged charge that Flutterwave's API doesn't confirm isn't remembered, so it can't stop the genuine webhook from being processed.
 
 A listener must still check the amount against the order's own price:
 

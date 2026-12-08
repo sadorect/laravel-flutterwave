@@ -106,3 +106,26 @@ async fn refunds_that_cant_succeed_never_reach_the_refund_endpoint(app: Applicat
 
     http.assert_not_sent(|request| request.url().ends_with("/refund"));
 }
+
+#[laravel::test(app = common::create)]
+async fn flutterwaves_reason_is_part_of_the_error(_app: Application) {
+    let _http = client::fake()
+        .with(
+            "api.flutterwave.com/v3/transactions/5/verify",
+            ok(transaction(5, "order-5", "successful", json!(1000), "NGN")),
+        )
+        .with(
+            "api.flutterwave.com/v3/transactions/5/refund",
+            client::response().status(400).json(
+                json!({"status": "error", "message": "Some error occured", "data": "Insufficient Wallet Balance"}),
+            ),
+        );
+    let flutterwave = laravel::resolve::<Flutterwave>().await.unwrap();
+
+    let error = flutterwave.refund(CreateRefund::full(5)).await.unwrap_err();
+
+    assert_eq!(
+        error.to_string(),
+        "Flutterwave returned 400: Some error occured: Insufficient Wallet Balance"
+    );
+}
