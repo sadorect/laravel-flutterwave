@@ -17,7 +17,9 @@ use serde_json::Value;
 use sha2::{Digest, Sha256};
 use subtle::ConstantTimeEq;
 
-use crate::{Flutterwave, FlutterwaveConfig, FlutterwaveError, Money, Transaction};
+use crate::{
+    Flutterwave, FlutterwaveConfig, FlutterwaveError, Money, Subscription, Transaction, TransactionStatus, Transfer,
+};
 
 /// The header Flutterwave puts the dashboard's secret hash in.
 pub const HASH_HEADER: &str = "verif-hash";
@@ -57,6 +59,39 @@ pub struct WebhookReceived {
 pub struct ChargeSucceeded {
     /// The paid transaction, as Flutterwave's API reports it.
     pub transaction: Transaction,
+}
+
+/// A payment failed, as confirmed with Flutterwave's API.
+///
+/// Dispatched for a charge webhook with status `failed` once the verify endpoint reports the
+/// same transaction as failed. Use it to tell the customer, or to retry a renewal.
+#[derive(Debug, Clone, Event, Queueable)]
+pub struct ChargeFailed {
+    /// The failed transaction, as Flutterwave's API reports it.
+    pub transaction: Transaction,
+}
+
+/// A transfer finished, successfully or not, as confirmed with Flutterwave's API.
+///
+/// Dispatched for a `transfer.completed` webhook (or a legacy `Transfer` one) once the transfer,
+/// fetched from Flutterwave, has finished with the status the webhook reports.
+#[derive(Debug, Clone, Event, Queueable)]
+pub struct TransferSettled {
+    /// The transfer, as Flutterwave's API reports it.
+    pub transfer: Transfer,
+}
+
+/// A subscription changed, such as being cancelled, as confirmed with Flutterwave's API.
+///
+/// Dispatched for a `subscription.*` webhook once the customer's subscriptions, fetched from
+/// Flutterwave, include it with the status the webhook reports. With the `billable` feature,
+/// the stored subscription is updated before this is dispatched.
+#[derive(Debug, Clone, Event, Queueable)]
+pub struct SubscriptionChanged {
+    /// The webhook, such as `subscription.cancelled`.
+    pub event: String,
+    /// The subscription, as Flutterwave's API reports it.
+    pub subscription: Subscription,
 }
 
 /// `POST /api/flutterwave/webhook`: receive a webhook from Flutterwave.
@@ -160,15 +195,54 @@ async fn handle(flutterwave: &Flutterwave, event: Option<String>, data: Value) -
     .dispatch()
     .await?;
 
-    let successful = data.get("status").and_then(Value::as_str) == Some("successful");
-    if is_charge(event.as_deref()) && successful {
-        match charge_succeeded(flutterwave, &data).await? {
-            Some(charge) => charge.dispatch().await?,
-            None => return Ok(Handled::Unconfirmed),
+    let status = data.get("status").and_then(Value::as_str).unwrap_or_default();
+    let name = event.as_deref().unwrap_or_default();
+    let confirmed = if is_charge(event.as_deref()) && status == "successful" {
+        match confirm_charge(flutterwave, &data, &TransactionStatus::Successful).await? {
+            Some(transaction) => {
+                #[cfg(feature = "billable")]
+                crate::billable::charge_succeeded(&transaction, claimed_plan(&data)).await?;
+                ChargeSucceeded { transaction }.dispatch().await?;
+                true
+            }
+            None => false,
         }
-    }
+    } else if is_charge(event.as_deref()) && status == "failed" {
+        match confirm_charge(flutterwave, &data, &TransactionStatus::Failed).await? {
+            Some(transaction) => {
+                ChargeFailed { transaction }.dispatch().await?;
+                true
+            }
+            None => false,
+        }
+    } else if name == "transfer.completed" || name == "Transfer" {
+        match confirm_transfer(flutterwave, &data).await? {
+            Some(transfer) => {
+                TransferSettled { transfer }.dispatch().await?;
+                true
+            }
+            None => false,
+        }
+    } else if name.starts_with("subscription.") {
+        match confirm_subscription(flutterwave, &data).await? {
+            Some(subscription) => {
+                #[cfg(feature = "billable")]
+                crate::billable::subscription_changed(&subscription).await?;
+                SubscriptionChanged {
+                    event: name.to_owned(),
+                    subscription,
+                }
+                .dispatch()
+                .await?;
+                true
+            }
+            None => false,
+        }
+    } else {
+        true
+    };
 
-    Ok(Handled::Done)
+    Ok(if confirmed { Handled::Done } else { Handled::Unconfirmed })
 }
 
 /// Whether an event reports a payment: `charge.completed`, or a legacy `…_TRANSACTION` type such
@@ -177,47 +251,127 @@ fn is_charge(event: Option<&str>) -> bool {
     event.is_some_and(|event| event == "charge.completed" || event.ends_with("_TRANSACTION"))
 }
 
-/// Build [`ChargeSucceeded`] from a `charge.completed` payload, confirming it with the API.
-///
-/// Returns `None`, after reporting why, when the payload isn't a successful payment or doesn't
-/// match the transaction at Flutterwave.
-async fn charge_succeeded(flutterwave: &Flutterwave, data: &Value) -> laravel::Result<Option<ChargeSucceeded>> {
-    if data.get("status").and_then(Value::as_str) != Some("successful") {
-        return Ok(None);
+/// Decide what an API error means for a webhook: Flutterwave being down or failing is retried
+/// later (`Err`); anything else, such as an unknown id, means the webhook is ignored (`Ok`).
+fn retry_or_ignore(error: FlutterwaveError, what: &str) -> laravel::Result<()> {
+    match error {
+        FlutterwaveError::Unavailable | FlutterwaveError::Api { status: 500.., .. } => Err(error.into()),
+        error => {
+            tracing::warn!(%error, "Couldn't confirm a Flutterwave {what} webhook, so it was ignored");
+            Ok(())
+        }
     }
+}
+
+/// The transaction a charge webhook is about, if Flutterwave's API confirms it has `expected`
+/// status, the same reference and, for a successful one, the same amount and currency.
+///
+/// Returns `None`, after reporting why, when it doesn't.
+async fn confirm_charge(
+    flutterwave: &Flutterwave,
+    data: &Value,
+    expected: &TransactionStatus,
+) -> laravel::Result<Option<Transaction>> {
     let (Some(id), Some(reference)) = (
         data.get("id").and_then(Value::as_u64),
         data.get("tx_ref").or_else(|| data.get("txRef")).and_then(Value::as_str),
     ) else {
-        tracing::warn!("A charge.completed webhook didn't have an id and tx_ref");
+        tracing::warn!("A charge webhook didn't have an id and tx_ref");
         return Ok(None);
     };
-    let claimed = claimed_amount(data);
 
     let confirmed = match flutterwave.verify(id).await {
         Ok(transaction) => transaction,
-        // Flutterwave is down or failing: fail so the webhook is retried later.
-        Err(error @ (FlutterwaveError::Unavailable | FlutterwaveError::Api { status: 500.., .. })) => {
-            return Err(error.into());
-        }
-        // Flutterwave doesn't know the transaction: a forged or mistaken webhook. Don't retry it.
-        Err(error) => {
-            tracing::warn!(%error, "Couldn't confirm a charge.completed webhook, so it was ignored");
-            return Ok(None);
-        }
+        Err(error) => return retry_or_ignore(error, "charge").map(|()| None),
     };
 
-    if !confirmed.is_paid() || confirmed.reference != reference || claimed != Some(confirmed.amount) {
+    let amount_matches = *expected != TransactionStatus::Successful || claimed_amount(data) == Some(confirmed.amount);
+    if &confirmed.status != expected || confirmed.reference != reference || !amount_matches {
         tracing::warn!(
             reference = %confirmed.reference,
             confirmed_amount = %confirmed.amount,
             confirmed_status = %confirmed.status,
-            "A charge.completed webhook doesn't match the transaction at Flutterwave, so it was ignored"
+            "A charge webhook doesn't match the transaction at Flutterwave, so it was ignored"
         );
         return Ok(None);
     }
 
-    Ok(Some(ChargeSucceeded { transaction: confirmed }))
+    Ok(Some(confirmed))
+}
+
+/// The payment plan a charge webhook says it's for, if any. Unconfirmed: billing only uses it
+/// together with a confirmed transaction from the same customer, for the plan's amount.
+#[cfg_attr(not(feature = "billable"), allow(dead_code))]
+fn claimed_plan(data: &Value) -> Option<u64> {
+    let plan = data.get("payment_plan").or_else(|| data.get("paymentPlan"))?;
+    plan.as_u64()
+        .or_else(|| plan.as_str().and_then(|text| text.trim().parse().ok()))
+        .filter(|plan| *plan > 0)
+}
+
+/// The transfer a webhook is about, if Flutterwave's API reports it finished with the status the
+/// webhook claims.
+async fn confirm_transfer(flutterwave: &Flutterwave, data: &Value) -> laravel::Result<Option<Transfer>> {
+    // v3 sends the transfer as `data`; the legacy format nests it under `transfer`.
+    let data = data
+        .get("transfer")
+        .filter(|transfer| transfer.is_object())
+        .unwrap_or(data);
+    let Some(id) = data.get("id").and_then(Value::as_u64) else {
+        tracing::warn!("A transfer webhook didn't have an id");
+        return Ok(None);
+    };
+    let claimed = data.get("status").and_then(Value::as_str).unwrap_or_default();
+
+    let confirmed = match flutterwave.verify_transfer(id).await {
+        Ok(transfer) => transfer,
+        Err(error) => return retry_or_ignore(error, "transfer").map(|()| None),
+    };
+
+    if !confirmed.status.is_final() || !confirmed.status.to_string().eq_ignore_ascii_case(claimed) {
+        tracing::warn!(
+            reference = %confirmed.reference,
+            confirmed_status = %confirmed.status,
+            "A transfer webhook doesn't match the transfer at Flutterwave, so it was ignored"
+        );
+        return Ok(None);
+    }
+
+    Ok(Some(confirmed))
+}
+
+/// The subscription a webhook is about, if the customer's subscriptions at Flutterwave include
+/// it with the status the webhook claims.
+async fn confirm_subscription(flutterwave: &Flutterwave, data: &Value) -> laravel::Result<Option<Subscription>> {
+    let id = data.get("id").and_then(Value::as_u64);
+    let email = data
+        .get("customer")
+        .and_then(|customer| customer.get("customer_email").or_else(|| customer.get("email")))
+        .or_else(|| data.get("customer_email"))
+        .and_then(Value::as_str);
+    let (Some(id), Some(email)) = (id, email) else {
+        tracing::warn!("A subscription webhook didn't have an id and customer email");
+        return Ok(None);
+    };
+    let claimed = data.get("status").and_then(Value::as_str).unwrap_or_default();
+
+    let subscriptions = match flutterwave.subscriptions(email, None).await {
+        Ok(subscriptions) => subscriptions,
+        Err(error) => return retry_or_ignore(error, "subscription").map(|()| None),
+    };
+    let Some(confirmed) = subscriptions.into_iter().find(|subscription| subscription.id == id) else {
+        tracing::warn!("A subscription webhook is for a subscription Flutterwave doesn't list, so it was ignored");
+        return Ok(None);
+    };
+    if !confirmed.status.as_str().eq_ignore_ascii_case(claimed) {
+        tracing::warn!(
+            confirmed_status = confirmed.status.as_str(),
+            "A subscription webhook doesn't match the subscription at Flutterwave, so it was ignored"
+        );
+        return Ok(None);
+    }
+
+    Ok(Some(confirmed))
 }
 
 /// The amount and currency a webhook claims, if it has both.

@@ -16,6 +16,9 @@ impl ServiceProvider for FlutterwaveServiceProvider {
     }
 
     fn register(&self, app: &mut Registrar) {
+        #[cfg(feature = "billable")]
+        app.migrations().add(crate::billable::migrations());
+
         app.singleton(async |app| Ok(Flutterwave::new(app.config().section::<FlutterwaveConfig>())));
 
         let config = app.config().section::<FlutterwaveConfig>();
@@ -38,6 +41,23 @@ impl ServiceProvider for FlutterwaveServiceProvider {
             return Err(laravel::abort_with(
                 500,
                 "FLUTTERWAVE_SECRET_KEY must be a secret key starting with FLWSECK- or FLWSECK_TEST-.",
+            ));
+        }
+
+        if let Some(public_key) = config.public_key.as_deref().filter(|key| !key.is_empty()) {
+            let expected = if config.is_test() { "FLWPUBK_TEST-" } else { "FLWPUBK-" };
+            if !public_key.starts_with(expected) {
+                return Err(laravel::abort_with(
+                    500,
+                    "FLUTTERWAVE_PUBLIC_KEY must be a public key (FLWPUBK-…) in the same mode as FLUTTERWAVE_SECRET_KEY.",
+                ));
+            }
+        }
+
+        if config.transfer_limits().is_err() {
+            return Err(laravel::abort_with(
+                500,
+                "FLUTTERWAVE_TRANSFER_LIMITS must be comma-separated amounts such as `NGN 500000.00`.",
             ));
         }
 

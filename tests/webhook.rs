@@ -2,14 +2,18 @@
 
 mod common;
 
-use common::{WEBHOOK, WEBHOOK_HASH, charge_completed, legacy_charge, ok, transaction};
+use common::{WEBHOOK, WEBHOOK_HASH, charge_completed, legacy_charge, ok, transaction, transfer};
 use laravel::event::{self, Event};
 use laravel::http::client;
 use laravel::testing::prelude::*;
-use laravel_flutterwave::{ChargeSucceeded, Currency, Money, WebhookReceived};
+use laravel_flutterwave::{
+    ChargeFailed, ChargeSucceeded, Currency, Money, SubscriptionChanged, SubscriptionStatus, TransferSettled,
+    TransferStatus, WebhookReceived,
+};
 use serde_json::json;
 
-const PING: &str = r#"{"event":"transfer.completed","data":{"id":33286,"status":"SUCCESSFUL"}}"#;
+/// An event this crate doesn't type, so it's only passed on as `WebhookReceived`.
+const PING: &str = r#"{"event":"virtualaccount.created","data":{"id":33286,"status":"active"}}"#;
 
 #[laravel::test(app = common::create)]
 async fn a_webhook_with_the_right_hash_is_accepted(app: Application) {
@@ -23,7 +27,7 @@ async fn a_webhook_with_the_right_hash_is_accepted(app: Application) {
         .assert_ok();
 
     events.assert_dispatched_where::<WebhookReceived>(|event| {
-        event.event.as_deref() == Some("transfer.completed") && event.data["id"] == 33286
+        event.event.as_deref() == Some("virtualaccount.created") && event.data["id"] == 33286
     });
 }
 
@@ -156,19 +160,38 @@ async fn a_webhook_for_another_reference_is_ignored(app: Application) {
 }
 
 #[laravel::test(app = common::create)]
-async fn a_failed_charge_is_not_verified_or_dispatched(app: Application) {
+async fn a_failed_charge_is_confirmed_and_dispatched(app: Application) {
     let events = event::fake();
-    let http = client::fake();
-    let body = charge_completed(9002, "order-1043", "failed", json!(5000), "NGN");
+    let _http = client::fake().with(
+        "api.flutterwave.com/v3/transactions/9002/verify",
+        ok(transaction(9002, "order-1043", "failed", json!(5000), "NGN")),
+    );
 
     app.post(WEBHOOK)
         .header("verif-hash", WEBHOOK_HASH)
-        .body(body)
+        .body(charge_completed(9002, "order-1043", "failed", json!(5000), "NGN"))
         .await
         .assert_ok();
 
-    http.assert_nothing_sent();
     events.assert_not_dispatched::<ChargeSucceeded>();
+    events.assert_dispatched_where::<ChargeFailed>(|event| event.transaction.reference == "order-1043");
+}
+
+#[laravel::test(app = common::create)]
+async fn a_failed_charge_that_actually_succeeded_is_ignored(app: Application) {
+    let events = event::fake();
+    let _http = client::fake().with(
+        "api.flutterwave.com/v3/transactions/9002/verify",
+        ok(transaction(9002, "order-1043", "successful", json!(5000), "NGN")),
+    );
+
+    app.post(WEBHOOK)
+        .header("verif-hash", WEBHOOK_HASH)
+        .body(charge_completed(9002, "order-1043", "failed", json!(5000), "NGN"))
+        .await
+        .assert_ok();
+
+    events.assert_not_dispatched::<ChargeFailed>();
 }
 
 #[laravel::test(app = common::create)]
@@ -323,4 +346,102 @@ async fn a_forged_charge_does_not_block_the_genuine_webhook(app: Application) {
         .await
         .assert_ok();
     events.assert_dispatched_times::<ChargeSucceeded>(1);
+}
+
+async fn deliver(app: &Application, body: serde_json::Value) {
+    app.post(WEBHOOK)
+        .header("verif-hash", WEBHOOK_HASH)
+        .body(body.to_string())
+        .await
+        .assert_ok();
+}
+
+#[laravel::test(app = common::create)]
+async fn a_settled_transfer_is_confirmed_in_both_formats(app: Application) {
+    let events = event::fake();
+    let _http = client::fake()
+        .with(
+            "api.flutterwave.com/v3/transfers/396432",
+            ok(transfer(396_432, "payout-1", "SUCCESSFUL", json!(500))),
+        )
+        .with(
+            "api.flutterwave.com/v3/transfers/396433",
+            ok(transfer(396_433, "payout-2", "FAILED", json!(500))),
+        );
+
+    deliver(&app, json!({ "event": "transfer.completed", "event.type": "Transfer", "data": transfer(396_432, "payout-1", "SUCCESSFUL", json!(500)) })).await;
+    deliver(
+        &app,
+        json!({ "event.type": "Transfer", "transfer": transfer(396_433, "payout-2", "FAILED", json!(500)) }),
+    )
+    .await;
+
+    events.assert_dispatched_where::<TransferSettled>(|event| {
+        event.transfer.reference == "payout-1" && event.transfer.status == TransferStatus::Successful
+    });
+    events.assert_dispatched_where::<TransferSettled>(|event| {
+        event.transfer.reference == "payout-2" && event.transfer.status == TransferStatus::Failed
+    });
+}
+
+#[laravel::test(app = common::create)]
+async fn a_transfer_webhook_that_disagrees_with_the_api_is_ignored(app: Application) {
+    let events = event::fake();
+    // The webhook says it succeeded, but Flutterwave is still processing it.
+    let _http = client::fake().with(
+        "api.flutterwave.com/v3/transfers/396432",
+        ok(transfer(396_432, "payout-1", "PENDING", json!(500))),
+    );
+
+    deliver(
+        &app,
+        json!({ "event": "transfer.completed", "data": transfer(396_432, "payout-1", "SUCCESSFUL", json!(500)) }),
+    )
+    .await;
+
+    events.assert_not_dispatched::<TransferSettled>();
+}
+
+fn subscription(id: u64, status: &str) -> serde_json::Value {
+    json!({ "id": id, "amount": 5000, "customer": { "id": 1, "customer_email": "ada@example.com" }, "plan": 52045,
+            "status": status, "created_at": "2026-12-08T10:00:00.000Z" })
+}
+
+#[laravel::test(app = common::create)]
+async fn a_subscription_change_is_confirmed_with_the_customers_subscriptions(app: Application) {
+    let events = event::fake();
+    let _http = client::fake().with(
+        "api.flutterwave.com/v3/subscriptions?*",
+        ok(json!([subscription(4147, "cancelled")])),
+    );
+
+    deliver(
+        &app,
+        json!({ "event": "subscription.cancelled", "data": subscription(4147, "cancelled") }),
+    )
+    .await;
+
+    events.assert_dispatched_where::<SubscriptionChanged>(|event| {
+        event.event == "subscription.cancelled"
+            && event.subscription.id == 4147
+            && event.subscription.status == SubscriptionStatus::Cancelled
+    });
+}
+
+#[laravel::test(app = common::create)]
+async fn a_forged_subscription_change_is_ignored(app: Application) {
+    let events = event::fake();
+    // Flutterwave still has it active.
+    let _http = client::fake().with(
+        "api.flutterwave.com/v3/subscriptions?*",
+        ok(json!([subscription(4147, "active")])),
+    );
+
+    deliver(
+        &app,
+        json!({ "event": "subscription.cancelled", "data": subscription(4147, "cancelled") }),
+    )
+    .await;
+
+    events.assert_not_dispatched::<SubscriptionChanged>();
 }

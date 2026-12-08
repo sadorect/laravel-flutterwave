@@ -22,20 +22,34 @@
 //!     })
 //! ```
 
+#[cfg(feature = "billable")]
+pub mod billable;
+mod cards;
 mod client;
 mod config;
 mod money;
 mod provider;
 mod refunds;
 mod secret;
+mod splits;
+mod subscriptions;
+mod transfers;
 mod webhook;
 
+#[cfg(feature = "billable")]
+pub use billable::{Billable, Billing, BillingError, FlutterwaveSubscription, NewSubscription};
+pub use cards::{ChargeSavedCard, SavedCard, SavedCardCharge};
 pub use client::{
-    API_BASE_URL, Flutterwave, FlutterwaveError, InitializePayment, PaymentLink, Transaction, TransactionStatus,
+    API_BASE_URL, Card, Flutterwave, FlutterwaveError, InitializePayment, PaymentLink, Transaction, TransactionStatus,
 };
 pub use config::FlutterwaveConfig;
 pub use money::{Currency, Money, MoneyError};
 pub use provider::FlutterwaveServiceProvider;
 pub use refunds::{CreateRefund, Refund, RefundStatus};
 pub use secret::Secret;
-pub use webhook::{ChargeSucceeded, HASH_HEADER, WebhookReceived, webhook};
+pub use splits::{Commission, CreateSubaccount, PaymentSplit, Percentage, SplitShare, Subaccount};
+pub use subscriptions::{CreatePlan, Interval, Plan, Subscription, SubscriptionStatus};
+pub use transfers::{Bank, InitiateTransfer, ResolvedAccount, Transfer, TransferStatus};
+pub use webhook::{
+    ChargeFailed, ChargeSucceeded, HASH_HEADER, SubscriptionChanged, TransferSettled, WebhookReceived, webhook,
+};

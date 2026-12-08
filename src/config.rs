@@ -17,6 +17,8 @@ use crate::Secret;
 /// | `FLUTTERWAVE_WEBHOOK_REPLAY_TTL` | 1440 minutes | How long processed events are remembered |
 /// | `FLUTTERWAVE_WEBHOOK_ALLOWED_IPS` | none | Comma-separated source IPs to accept, if set |
 /// | `FLUTTERWAVE_TIMEOUT` | 15 seconds | How long to wait for Flutterwave's API |
+/// | `FLUTTERWAVE_TRANSFERS_ENABLED` | `false` | Whether this application may send transfers |
+/// | `FLUTTERWAVE_TRANSFER_LIMITS` | none | Largest transfer per currency, such as `NGN 500000.00` |
 // `Debug` is safe to derive: `Secret` fields print as `[redacted]`.
 #[derive(Debug, Clone, Section)]
 pub struct FlutterwaveConfig {
@@ -54,6 +56,15 @@ pub struct FlutterwaveConfig {
     /// How long to wait for Flutterwave's API.
     #[env("FLUTTERWAVE_TIMEOUT", seconds, default = 15)]
     pub timeout: ExactDuration,
+
+    /// Whether this application may send money out with transfers. Off by default.
+    #[env("FLUTTERWAVE_TRANSFERS_ENABLED", default = false)]
+    pub transfers_enabled: bool,
+
+    /// The largest single transfer per currency, such as `NGN 500000.00,KES 20000.00`. When set,
+    /// transfers in a currency that isn't listed are refused.
+    #[env("FLUTTERWAVE_TRANSFER_LIMITS", separator = ",")]
+    pub transfer_limits: Vec<String>,
 }
 
 impl FlutterwaveConfig {
@@ -61,5 +72,10 @@ impl FlutterwaveConfig {
     #[must_use]
     pub fn is_test(&self) -> bool {
         self.secret_key.expose().starts_with("FLWSECK_TEST-")
+    }
+
+    /// Parse `FLUTTERWAVE_TRANSFER_LIMITS` into amounts.
+    pub fn transfer_limits(&self) -> Result<Vec<crate::Money>, crate::MoneyError> {
+        self.transfer_limits.iter().map(|limit| limit.trim().parse()).collect()
     }
 }

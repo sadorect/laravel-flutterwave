@@ -5,7 +5,7 @@ use laravel::http::client::{self, PendingRequest};
 use serde::{Deserialize, Serialize};
 use serde_json::{Number, Value};
 
-use crate::{Currency, FlutterwaveConfig, Money, MoneyError, Secret};
+use crate::{Currency, FlutterwaveConfig, Money, MoneyError, PaymentSplit, Secret};
 
 /// Flutterwave's API host. It isn't configurable, so the secret key can only ever be sent here.
 pub const API_BASE_URL: &str = "https://api.flutterwave.com";
@@ -87,6 +87,36 @@ pub enum FlutterwaveError {
         status: TransactionStatus,
     },
 
+    /// Flutterwave has no transaction with this reference or id.
+    #[error("Flutterwave has no transaction {0}")]
+    #[status(404)]
+    TransactionNotFound(String),
+
+    /// Transfers are off: set `FLUTTERWAVE_TRANSFERS_ENABLED=true` to send money out.
+    #[error("transfers are disabled")]
+    #[status(403)]
+    TransfersDisabled,
+
+    /// A transfer is above `FLUTTERWAVE_TRANSFER_LIMITS`, or in a currency it doesn't list.
+    #[error("the transfer of {amount} is above the limit of {limit}")]
+    #[status(422)]
+    TransferLimitExceeded {
+        /// The transfer asked for.
+        amount: Money,
+        /// The configured limit for its currency, zero when the currency isn't listed.
+        limit: Money,
+    },
+
+    /// A bank code, account number or other id is empty or has unexpected characters.
+    #[error("the {0} is invalid")]
+    #[status(422)]
+    InvalidField(&'static str),
+
+    /// Inline checkout needs `FLUTTERWAVE_PUBLIC_KEY`.
+    #[error("FLUTTERWAVE_PUBLIC_KEY isn't set")]
+    #[status(500)]
+    MissingPublicKey,
+
     /// The transaction was paid, but not the expected amount or currency.
     #[error("the transaction {reference} paid {paid}, but {expected} was expected")]
     #[status(402)]
@@ -126,6 +156,8 @@ pub struct InitializePayment {
     description: Option<String>,
     logo: Option<String>,
     meta: Option<Value>,
+    payment_plan: Option<u64>,
+    splits: Vec<PaymentSplit>,
 }
 
 impl InitializePayment {
@@ -152,6 +184,8 @@ impl InitializePayment {
             description: None,
             logo: None,
             meta: None,
+            payment_plan: None,
+            splits: Vec::new(),
         }
     }
 
@@ -208,8 +242,42 @@ impl InitializePayment {
         self
     }
 
+    /// Subscribe the customer to this payment plan: the payment is its first charge, and
+    /// Flutterwave charges the card again each period. Create plans with
+    /// [`Flutterwave::create_plan`].
+    #[must_use]
+    pub fn payment_plan(mut self, plan_id: u64) -> Self {
+        self.payment_plan = Some(plan_id);
+        self
+    }
+
+    /// Share the payment with a subaccount. Call it once per subaccount.
+    #[must_use]
+    pub fn split(mut self, split: PaymentSplit) -> Self {
+        self.splits.push(split);
+        self
+    }
+
+    /// Your reference for the payment.
+    #[must_use]
+    pub fn reference(&self) -> &str {
+        &self.reference
+    }
+
+    /// The amount to charge.
+    #[must_use]
+    pub fn amount(&self) -> Money {
+        self.amount
+    }
+
     fn validate(&self) -> Result<(), FlutterwaveError> {
         validate_reference(&self.reference)?;
+        for split in &self.splits {
+            split.validate(self.amount)?;
+        }
+        if self.payment_plan == Some(0) {
+            return Err(FlutterwaveError::InvalidField("payment plan"));
+        }
         validate_email(&self.email)?;
         if self.amount.is_zero() {
             return Err(FlutterwaveError::InvalidAmount(MoneyError::InvalidAmount));
@@ -236,6 +304,39 @@ struct PaymentBody<'a> {
     customizations: Option<Customizations<'a>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     meta: Option<&'a Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    payment_plan: Option<u64>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    subaccounts: Vec<Value>,
+}
+
+/// The body of `POST /v3/payments`, also used for inline checkout.
+fn payment_body(payment: &InitializePayment) -> Result<Value, FlutterwaveError> {
+    payment.validate()?;
+
+    let customizations = (payment.title.is_some() || payment.description.is_some() || payment.logo.is_some())
+        .then_some(Customizations {
+            title: payment.title.as_deref(),
+            description: payment.description.as_deref(),
+            logo: payment.logo.as_deref(),
+        });
+    let body = PaymentBody {
+        tx_ref: &payment.reference,
+        amount: payment.amount.to_api(),
+        currency: payment.amount.currency(),
+        redirect_url: payment.redirect_url.trim(),
+        customer: CustomerBody {
+            email: payment.email.trim(),
+            name: payment.customer_name.as_deref(),
+            phonenumber: payment.phone_number.as_deref(),
+        },
+        payment_options: (!payment.payment_options.is_empty()).then(|| payment.payment_options.join(",")),
+        customizations,
+        meta: payment.meta.as_ref(),
+        payment_plan: payment.payment_plan,
+        subaccounts: payment.splits.iter().map(PaymentSplit::to_api).collect(),
+    };
+    serde_json::to_value(body).map_err(|_| FlutterwaveError::InvalidResponse)
 }
 
 #[derive(Serialize)]
@@ -324,6 +425,26 @@ pub struct Transaction {
     pub customer_email: Option<String>,
     /// The `meta` given when the payment started.
     pub meta: Value,
+    /// The card, for card payments. Its reusable token is left out: get it with
+    /// [`Flutterwave::saved_card`] when you mean to charge the card again.
+    pub card: Option<Card>,
+}
+
+/// The card a payment was made with, without its reusable token.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Card {
+    /// The card's brand, such as `MASTERCARD` or `VISA`.
+    pub brand: Option<String>,
+    /// The first six digits, which identify the issuer.
+    pub first_six: Option<String>,
+    /// The last four digits.
+    pub last_four: Option<String>,
+    /// The expiry, as `MM/YY`.
+    pub expiry: Option<String>,
+    /// The issuing bank's description of the card.
+    pub issuer: Option<String>,
+    /// The issuing country, such as `NG`.
+    pub country: Option<String>,
 }
 
 impl Transaction {
@@ -376,11 +497,44 @@ pub(crate) struct RawTransaction {
     customer: Option<RawCustomer>,
     #[serde(default)]
     meta: Value,
+    #[serde(default)]
+    pub(crate) card: Option<RawCard>,
 }
 
 #[derive(Deserialize)]
 struct RawCustomer {
     email: Option<String>,
+}
+
+#[derive(Deserialize)]
+pub(crate) struct RawCard {
+    #[serde(default, rename = "type")]
+    brand: Option<String>,
+    #[serde(default)]
+    first_6digits: Option<String>,
+    #[serde(default)]
+    last_4digits: Option<String>,
+    #[serde(default)]
+    expiry: Option<String>,
+    #[serde(default)]
+    issuer: Option<String>,
+    #[serde(default)]
+    country: Option<String>,
+    #[serde(default)]
+    pub(crate) token: Option<String>,
+}
+
+impl RawCard {
+    pub(crate) fn card(&self) -> Card {
+        Card {
+            brand: self.brand.clone(),
+            first_six: self.first_6digits.clone(),
+            last_four: self.last_4digits.clone(),
+            expiry: self.expiry.clone(),
+            issuer: self.issuer.clone(),
+            country: self.country.clone(),
+        }
+    }
 }
 
 impl TryFrom<RawTransaction> for Transaction {
@@ -401,6 +555,7 @@ impl TryFrom<RawTransaction> for Transaction {
             created_at: raw.created_at,
             customer_email: raw.customer.and_then(|customer| customer.email),
             meta: raw.meta,
+            card: raw.card.as_ref().map(RawCard::card),
         })
     }
 }
@@ -417,8 +572,11 @@ struct Envelope<T> {
 #[derive(Clone)]
 pub struct Flutterwave {
     secret_key: Secret,
+    public_key: Option<String>,
     timeout: laravel::time::ExactDuration,
     test_mode: bool,
+    pub(crate) transfers_enabled: bool,
+    pub(crate) transfer_limits: Vec<String>,
 }
 
 impl std::fmt::Debug for Flutterwave {
@@ -435,8 +593,11 @@ impl Flutterwave {
     pub fn new(config: &FlutterwaveConfig) -> Self {
         Self {
             secret_key: config.secret_key.clone(),
+            public_key: config.public_key.clone().filter(|key| !key.is_empty()),
             timeout: config.timeout,
             test_mode: config.is_test(),
+            transfers_enabled: config.transfers_enabled,
+            transfer_limits: config.transfer_limits.clone(),
         }
     }
 
@@ -455,6 +616,17 @@ impl Flutterwave {
     /// A `POST` request to a path on Flutterwave's API.
     pub(crate) fn post(&self, path: &str) -> PendingRequest {
         self.request().post(path)
+    }
+
+    /// A `PUT` request to a path on Flutterwave's API.
+    pub(crate) fn put(&self, path: &str) -> PendingRequest {
+        self.request().put(path)
+    }
+
+    /// Whether the client uses a test-mode key.
+    #[must_use]
+    pub fn is_test_mode(&self) -> bool {
+        self.test_mode
     }
 
     /// Send a request and return its `data`.
@@ -508,28 +680,7 @@ impl Flutterwave {
 
     /// Start a payment and get the hosted checkout link for the customer.
     pub async fn initialize(&self, payment: InitializePayment) -> Result<PaymentLink, FlutterwaveError> {
-        payment.validate()?;
-
-        let customizations = (payment.title.is_some() || payment.description.is_some() || payment.logo.is_some())
-            .then_some(Customizations {
-                title: payment.title.as_deref(),
-                description: payment.description.as_deref(),
-                logo: payment.logo.as_deref(),
-            });
-        let body = PaymentBody {
-            tx_ref: &payment.reference,
-            amount: payment.amount.to_api(),
-            currency: payment.amount.currency(),
-            redirect_url: payment.redirect_url.trim(),
-            customer: CustomerBody {
-                email: payment.email.trim(),
-                name: payment.customer_name.as_deref(),
-                phonenumber: payment.phone_number.as_deref(),
-            },
-            payment_options: (!payment.payment_options.is_empty()).then(|| payment.payment_options.join(",")),
-            customizations,
-            meta: payment.meta.as_ref(),
-        };
+        let body = payment_body(&payment)?;
 
         let raw: RawLink = Self::send(self.post("/v3/payments").json(&body)).await?;
         // Customers are redirected here, so it must be Flutterwave's own checkout.
@@ -543,6 +694,19 @@ impl Flutterwave {
         })
     }
 
+    /// The settings for Flutterwave's inline checkout (`FlutterwaveCheckout(...)` in the
+    /// browser), for paying without leaving your page.
+    ///
+    /// Render the returned JSON into your page and pass it to `FlutterwaveCheckout`. It holds
+    /// your public key, never the secret one. As with hosted checkout, verify the payment on your
+    /// server with [`Flutterwave::verify_payment`] afterwards: the browser can't be trusted.
+    pub fn inline_checkout(&self, payment: &InitializePayment) -> Result<Value, FlutterwaveError> {
+        let public_key = self.public_key.as_deref().ok_or(FlutterwaveError::MissingPublicKey)?;
+        let mut body = payment_body(payment)?;
+        body["public_key"] = public_key.into();
+        Ok(body)
+    }
+
     /// Look a transaction up by Flutterwave's id, such as the `transaction_id` in the redirect.
     ///
     /// This only reports what Flutterwave knows. To check that an order was paid, use
@@ -552,7 +716,8 @@ impl Flutterwave {
             self.get("/v3/transactions/{id}/verify")
                 .url_parameters([("id", id.to_string())]),
         )
-        .await?;
+        .await
+        .map_err(|error| not_found(error, &id.to_string()))?;
         if raw.id != id {
             return Err(FlutterwaveError::InvalidResponse);
         }
@@ -568,7 +733,8 @@ impl Flutterwave {
             self.get("/v3/transactions/verify_by_reference")
                 .query([("tx_ref", reference)]),
         )
-        .await?;
+        .await
+        .map_err(|error| not_found(error, reference))?;
         if raw.tx_ref != reference {
             return Err(FlutterwaveError::InvalidResponse);
         }
@@ -633,6 +799,32 @@ pub(crate) fn is_flutterwave_url(url: &str, test_mode: bool) -> bool {
     domains
         .iter()
         .any(|domain| host == *domain || host.strip_suffix(domain).is_some_and(|sub| sub.ends_with('.')))
+}
+
+/// Flutterwave answers an unknown transaction with a `400` and "No transaction was found".
+fn not_found(error: FlutterwaveError, what: &str) -> FlutterwaveError {
+    match error {
+        FlutterwaveError::Api {
+            status: 400 | 404,
+            message,
+        } if message.contains("No transaction was found") => FlutterwaveError::TransactionNotFound(what.to_owned()),
+        other => other,
+    }
+}
+
+/// Check a bank code and account number: letters and digits only, of sensible lengths.
+pub(crate) fn validate_account(bank_code: &str, account_number: &str) -> Result<(), FlutterwaveError> {
+    let valid = |text: &str, max: usize| {
+        let text = text.trim();
+        !text.is_empty() && text.len() <= max && text.bytes().all(|byte| byte.is_ascii_alphanumeric())
+    };
+    if !valid(bank_code, 20) {
+        return Err(FlutterwaveError::InvalidField("bank code"));
+    }
+    if !valid(account_number, 34) {
+        return Err(FlutterwaveError::InvalidField("account number"));
+    }
+    Ok(())
 }
 
 /// Reject empty or obviously invalid email addresses before they reach Flutterwave.

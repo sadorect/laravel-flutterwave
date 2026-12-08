@@ -1658,6 +1658,7 @@ dependencies = [
  "laravel-flutterwave",
  "laravel-rust",
  "serde",
+ "serde_json",
  "subtle",
  "tokio",
  "tracing",

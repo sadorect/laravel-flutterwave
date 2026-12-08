@@ -9,7 +9,11 @@ repository = "https://github.com/sadorect/laravel-flutterwave"
 readme = "README.md"
 keywords = ["laravel", "flutterwave", "payments", "webhooks", "africa"]
 categories = ["web-programming", "api-bindings"]
-include = ["src/**", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE", "SECURITY.md"]
+include = ["src/**", "database/**", "build.rs", "Cargo.toml", "README.md", "CHANGELOG.md", "LICENSE", "SECURITY.md"]
+
+[features]
+## Cashier-style billing: store subscriptions in your database.
+billable = ["laravel-rust/database"]
 
 [dependencies]
 laravel-rust = { version = "0.2", default-features = false }
@@ -23,6 +27,7 @@ tracing = "0.1"
 zeroize = "1.8"
 
 [dev-dependencies]
+laravel-rust = { version = "0.2", default-features = false, features = ["database-sqlite"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 
 [lints.rust]

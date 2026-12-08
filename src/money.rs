@@ -23,8 +23,8 @@ use serde_json::Number;
 
 /// A currency Flutterwave can charge in.
 ///
-/// Every currency listed here has 100 subunits to the main unit. Currencies without subunits,
-/// such as the Ugandan shilling, aren't supported yet.
+/// Most have 100 subunits to the main unit. The Ugandan shilling, Rwandan franc and CFA francs
+/// have none, so their amounts are always whole.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "UPPERCASE")]
 #[non_exhaustive]
@@ -43,27 +43,66 @@ pub enum Currency {
     Eur,
     /// Pound sterling. Subunit: penny.
     Gbp,
+    /// Tanzanian shilling. Subunit: cent.
+    Tzs,
+    /// Egyptian pound. Subunit: piastre.
+    Egp,
+    /// Zambian kwacha. Subunit: ngwee.
+    Zmw,
+    /// Malawian kwacha. Subunit: tambala.
+    Mwk,
+    /// Ugandan shilling. No subunit.
+    Ugx,
+    /// Rwandan franc. No subunit.
+    Rwf,
+    /// Central African CFA franc. No subunit.
+    Xaf,
+    /// West African CFA franc. No subunit.
+    Xof,
 }
 
+/// Every supported currency, with its code and number of decimal places.
+const CURRENCIES: &[(Currency, &str, u32)] = &[
+    (Currency::Ngn, "NGN", 2),
+    (Currency::Ghs, "GHS", 2),
+    (Currency::Kes, "KES", 2),
+    (Currency::Zar, "ZAR", 2),
+    (Currency::Usd, "USD", 2),
+    (Currency::Eur, "EUR", 2),
+    (Currency::Gbp, "GBP", 2),
+    (Currency::Tzs, "TZS", 2),
+    (Currency::Egp, "EGP", 2),
+    (Currency::Zmw, "ZMW", 2),
+    (Currency::Mwk, "MWK", 2),
+    (Currency::Ugx, "UGX", 0),
+    (Currency::Rwf, "RWF", 0),
+    (Currency::Xaf, "XAF", 0),
+    (Currency::Xof, "XOF", 0),
+];
+
 impl Currency {
-    /// The number of subunits in one main unit.
+    /// The number of decimal places: 2, or 0 for currencies without a subunit.
     #[must_use]
-    pub const fn subunits_per_unit(self) -> u64 {
-        100
+    pub fn decimals(self) -> u32 {
+        CURRENCIES
+            .iter()
+            .find(|(currency, ..)| *currency == self)
+            .map_or(2, |(.., decimals)| *decimals)
+    }
+
+    /// The number of subunits in one main unit: 100, or 1 for currencies without a subunit.
+    #[must_use]
+    pub fn subunits_per_unit(self) -> u64 {
+        10_u64.pow(self.decimals())
     }
 
     /// The ISO 4217 code Flutterwave expects, such as `NGN`.
     #[must_use]
-    pub const fn code(self) -> &'static str {
-        match self {
-            Self::Ngn => "NGN",
-            Self::Ghs => "GHS",
-            Self::Kes => "KES",
-            Self::Zar => "ZAR",
-            Self::Usd => "USD",
-            Self::Eur => "EUR",
-            Self::Gbp => "GBP",
-        }
+    pub fn code(self) -> &'static str {
+        CURRENCIES
+            .iter()
+            .find(|(currency, ..)| *currency == self)
+            .map_or("", |(_, code, _)| code)
     }
 }
 
@@ -77,16 +116,12 @@ impl FromStr for Currency {
     type Err = MoneyError;
 
     fn from_str(value: &str) -> Result<Self, Self::Err> {
-        match value.trim().to_ascii_uppercase().as_str() {
-            "NGN" => Ok(Self::Ngn),
-            "GHS" => Ok(Self::Ghs),
-            "KES" => Ok(Self::Kes),
-            "ZAR" => Ok(Self::Zar),
-            "USD" => Ok(Self::Usd),
-            "EUR" => Ok(Self::Eur),
-            "GBP" => Ok(Self::Gbp),
-            _ => Err(MoneyError::UnsupportedCurrency),
-        }
+        let code = value.trim().to_ascii_uppercase();
+        CURRENCIES
+            .iter()
+            .find(|(_, known, _)| *known == code)
+            .map(|(currency, ..)| *currency)
+            .ok_or(MoneyError::UnsupportedCurrency)
     }
 }
 
@@ -96,8 +131,9 @@ pub enum MoneyError {
     /// The amount is too large to hold.
     #[error("the amount is too large")]
     Overflow,
-    /// The amount isn't a valid decimal number with at most two decimal places.
-    #[error("the amount must be a positive number with at most two decimal places")]
+    /// The amount isn't a valid decimal number with at most the currency's decimal places: two,
+    /// or none for currencies such as UGX.
+    #[error("the amount must be a positive number with at most two decimal places, or none for this currency")]
     InvalidAmount,
     /// The currency isn't one this crate supports.
     #[error("the currency isn't supported")]
@@ -132,20 +168,31 @@ impl Money {
 
     /// An amount given as decimal text in the main unit, such as `"1250.50"`.
     ///
-    /// Up to two decimal places are accepted. Signs, exponents, separators and floating point
+    /// Up to two decimal places are accepted, or none for a currency without a subunit. Signs, exponents, separators and floating point
     /// parsing are all rejected, so `"1,000"`, `"-5"` and `"1e3"` fail.
     pub fn parse_major(text: &str, currency: Currency) -> Result<Self, MoneyError> {
         let (whole, fraction) = text.split_once('.').unwrap_or((text, ""));
 
         let digits = |part: &str| part.bytes().all(|byte| byte.is_ascii_digit());
-        if whole.is_empty() || !digits(whole) || !digits(fraction) || fraction.len() > 2 || text.ends_with('.') {
+        let decimals = currency.decimals() as usize;
+        // Trailing zeros, as in "500.00" for UGX, don't add precision.
+        let fraction = if fraction.len() > decimals {
+            fraction.trim_end_matches('0')
+        } else {
+            fraction
+        };
+        if whole.is_empty() || !digits(whole) || !digits(fraction) || fraction.len() > decimals || text.ends_with('.') {
             return Err(MoneyError::InvalidAmount);
         }
 
         let whole: u64 = whole.parse().map_err(|_| MoneyError::Overflow)?;
-        let fraction: u64 = format!("{fraction:0<2}")
-            .parse()
-            .map_err(|_| MoneyError::InvalidAmount)?;
+        let fraction: u64 = if decimals == 0 {
+            0
+        } else {
+            format!("{fraction:0<decimals$}")
+                .parse()
+                .map_err(|_| MoneyError::InvalidAmount)?
+        };
 
         whole
             .checked_mul(currency.subunits_per_unit())
@@ -161,9 +208,7 @@ impl Money {
     /// exponent is rejected.
     pub fn from_api(number: &Number, currency: Currency) -> Result<Self, MoneyError> {
         let text = number.to_string();
-        // serde_json writes whole floats such as 100.0 with a trailing ".0".
-        let text = text.strip_suffix(".0").unwrap_or(&text);
-        Self::parse_major(text, currency)
+        Self::parse_major(&text, currency)
     }
 
     /// The amount as a number in the main unit, the form Flutterwave expects.
@@ -232,6 +277,9 @@ impl Money {
 impl fmt::Display for Money {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         let per_unit = self.currency.subunits_per_unit();
+        if per_unit == 1 {
+            return write!(f, "{} {}", self.currency, self.subunits);
+        }
         write!(
             f,
             "{} {}.{:02}",

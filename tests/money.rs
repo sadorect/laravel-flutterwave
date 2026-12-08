@@ -58,3 +58,27 @@ fn parsing_and_display_match() {
     assert!(Money::parse_major("1e3", Currency::Ngn).is_err());
     assert!(Money::parse_major("5.", Currency::Ngn).is_err());
 }
+
+#[test]
+fn currencies_without_a_subunit_are_whole() {
+    let price = Money::parse_major("5000", Currency::Ugx).unwrap();
+    assert_eq!(price.subunits(), 5000);
+    assert_eq!(price.to_string(), "UGX 5000");
+    assert_eq!(price, "UGX 5000".parse().unwrap());
+    assert_eq!(price.to_api(), Number::from(5000));
+    assert_eq!(
+        Money::from_api(&"5000.0".parse().unwrap(), Currency::Ugx).unwrap(),
+        price
+    );
+    assert!(Money::parse_major("5000.50", Currency::Ugx).is_err());
+    assert_eq!("xof".parse::<Currency>().unwrap(), Currency::Xof);
+}
+
+#[test]
+fn trailing_zeros_beyond_the_decimal_places_are_accepted() {
+    assert_eq!(
+        Money::parse_major("100.500", Currency::Ngn).unwrap(),
+        Money::subunit(10_050, Currency::Ngn)
+    );
+    assert!(Money::parse_major("100.505", Currency::Ngn).is_err());
+}

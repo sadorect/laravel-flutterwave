@@ -10,9 +10,10 @@ description = "A small Laravel Rust app for trying laravel-flutterwave end to en
 [workspace]
 
 [dependencies]
-laravel-flutterwave = { path = ".." }
+laravel-flutterwave = { path = "..", features = ["billable"] }
 laravel-rust = { version = "0.2", default-features = false, features = ["database-sqlite"] }
 serde = { version = "1", features = ["derive"] }
+serde_json = "1.0.157"
 subtle = "2.6"
 tokio = { version = "1", features = ["macros"] }
 tracing = "0.1"

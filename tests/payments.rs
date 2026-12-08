@@ -196,7 +196,7 @@ async fn verify_by_id_uses_the_transaction_id(app: Application) {
 }
 
 #[laravel::test(app = common::create)]
-async fn flutterwave_errors_carry_its_message(app: Application) {
+async fn an_unknown_reference_is_not_found(app: Application) {
     let _http = client::fake().with(
         "api.flutterwave.com/v3/transactions/verify_by_reference*",
         client::response()
@@ -205,10 +205,28 @@ async fn flutterwave_errors_carry_its_message(app: Application) {
     );
     let flutterwave = app.resolve::<Flutterwave>().await;
 
-    let error = flutterwave.verify_by_reference("order-404").await.unwrap_err();
+    let error = flutterwave
+        .verify_payment("order-404", Money::major(5, Currency::Ngn).unwrap())
+        .await
+        .unwrap_err();
+
+    assert!(matches!(error, FlutterwaveError::TransactionNotFound(ref reference) if reference == "order-404"));
+}
+
+#[laravel::test(app = common::create)]
+async fn flutterwave_errors_carry_its_message(app: Application) {
+    let _http = client::fake().with(
+        "api.flutterwave.com/v3/transactions/verify_by_reference*",
+        client::response()
+            .status(401)
+            .json(json!({ "status": "error", "message": "Invalid authorization key", "data": null })),
+    );
+    let flutterwave = app.resolve::<Flutterwave>().await;
+
+    let error = flutterwave.verify_by_reference("order-1").await.unwrap_err();
 
     assert!(matches!(
         error,
-        FlutterwaveError::Api { status: 400, ref message } if message.contains("No transaction")
+        FlutterwaveError::Api { status: 401, ref message } if message == "Invalid authorization key"
     ));
 }
